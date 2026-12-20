@@ -30,3 +30,7 @@ webp = "0.3.1"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# Optimize dependencies even in debug/test builds (argon2 is very slow unoptimized).
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,8 +1,8 @@
 //! WebSocket gateway: one reader loop and one writer task per connection.
 
 use crate::state::{AppError, QUEUE, State, error_frame};
-use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::State as Ax;
+use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use betterds::proto::{self, ClientFrame, op};
 use bytes::Bytes;
@@ -33,7 +33,12 @@ struct Bucket {
 
 impl Bucket {
     fn new(burst: f32, per_sec: f32) -> Self {
-        Bucket { tokens: burst, last: Instant::now(), burst, per_sec }
+        Bucket {
+            tokens: burst,
+            last: Instant::now(),
+            burst,
+            per_sec,
+        }
     }
     fn take(&mut self) -> bool {
         let now = Instant::now();
@@ -61,7 +66,9 @@ async fn run(sock: WebSocket, state: Arc<State>) {
         _ => None,
     };
     let Some(user_id) = user_id else {
-        let _ = sink.send(WsMsg::Binary(error_frame(401, "identify failed"))).await;
+        let _ = sink
+            .send(WsMsg::Binary(error_frame(401, "identify failed")))
+            .await;
         return;
     };
 
@@ -99,9 +106,7 @@ async fn run(sock: WebSocket, state: Arc<State>) {
     let no_limit = std::env::var_os("BETTERDS_NO_RATELIMIT").is_some();
     let mut msg_bucket = Bucket::new(10.0, 2.0);
     let mut misc_bucket = Bucket::new(20.0, 5.0);
-    while let Ok(Some(Ok(m))) =
-        tokio::time::timeout(Duration::from_secs(90), stream.next()).await
-    {
+    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(90), stream.next()).await {
         let b = match m {
             WsMsg::Binary(b) => b,
             WsMsg::Close(_) => break,
@@ -114,10 +119,11 @@ async fn run(sock: WebSocket, state: Arc<State>) {
                 continue;
             }
         };
-        let limited = !no_limit && match &frame {
-            ClientFrame::Send { .. } => !msg_bucket.take(),
-            _ => !misc_bucket.take(),
-        };
+        let limited = !no_limit
+            && match &frame {
+                ClientFrame::Send { .. } => !msg_bucket.take(),
+                _ => !misc_bucket.take(),
+            };
         if limited {
             reply(&weak, error_frame(429, "slow down"));
             continue;
@@ -142,23 +148,29 @@ async fn handle(
 ) -> Result<(), AppError> {
     match frame {
         ClientFrame::Identify { .. } => Err(AppError(400, "already identified")),
-        ClientFrame::Send { channel_id, content, attachments, nonce } => {
-            state.send_message(user_id, channel_id, content, attachments, nonce)
-        }
+        ClientFrame::Send {
+            channel_id,
+            content,
+            attachments,
+            nonce,
+        } => state.send_message(user_id, channel_id, content, attachments, nonce),
         ClientFrame::Typing { channel_id } => state.typing(user_id, channel_id),
-        ClientFrame::History { channel_id, before, limit } => {
+        ClientFrame::History {
+            channel_id,
+            before,
+            limit,
+        } => {
             let st = state.clone();
             // May touch disk: keep it off the async workers.
-            let (msgs, complete) = tokio::task::spawn_blocking(move || {
-                st.history(user_id, channel_id, before, limit)
-            })
-            .await
-            .map_err(|_| AppError(500, "internal"))??;
+            let (msgs, complete) =
+                tokio::task::spawn_blocking(move || st.history(user_id, channel_id, before, limit))
+                    .await
+                    .map_err(|_| AppError(500, "internal"))??;
             let bytes = proto::encode(&(op::HISTORY, (channel_id, &msgs, complete)));
             reply(tx, Bytes::from(bytes));
             Ok(())
         }
-        ClientFrame::CreateGuild { name } => state.create_guild(user_id, &name).map(|_| ()),
+        ClientFrame::CreateGuild { name } => state.create_guild(user_id, &name),
         ClientFrame::JoinGuild { invite } => state.join_guild(user_id, &invite),
         ClientFrame::CreateChannel { guild_id, name } => {
             state.create_channel(user_id, guild_id, &name)
@@ -170,6 +182,41 @@ async fn handle(
             reply(tx, state.users(&ids));
             Ok(())
         }
+        ClientFrame::OpenDm { user_id: other } => state.open_dm(user_id, other),
+        ClientFrame::CreateRole {
+            guild_id,
+            name,
+            color,
+            permissions,
+        } => state.create_role(user_id, guild_id, &name, color, permissions),
+        ClientFrame::UpdateRole {
+            guild_id,
+            role_id,
+            name,
+            color,
+            permissions,
+            position,
+        } => state.update_role(
+            user_id,
+            guild_id,
+            role_id,
+            &name,
+            color,
+            permissions,
+            position,
+        ),
+        ClientFrame::DeleteRole { guild_id, role_id } => {
+            state.delete_role(user_id, guild_id, role_id)
+        }
+        ClientFrame::SetMemberRoles {
+            guild_id,
+            user_id: target,
+            roles,
+        } => state.set_member_roles(user_id, guild_id, target, roles),
+        ClientFrame::Kick {
+            guild_id,
+            user_id: target,
+        } => state.kick(user_id, guild_id, target),
     }
 }
 

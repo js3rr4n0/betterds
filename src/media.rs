@@ -28,7 +28,10 @@ const THUMB_SIDE: u32 = 400;
 const PREVIEW_SIDE: u32 = 8;
 
 fn bearer(h: &HeaderMap) -> Option<&str> {
-    h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+    h.get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
 }
 
 pub async fn upload(Ax(state): Ax<Arc<State>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -54,15 +57,24 @@ pub fn ingest(state: &State, data: &[u8]) -> anyhow::Result<Attachment> {
 
     let format = image::guess_format(data)?;
     anyhow::ensure!(
-        matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP),
+        matches!(
+            format,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+        ),
         "unsupported image format"
     );
     let animated = match format {
         ImageFormat::Gif => {
             use image::AnimationDecoder;
-            image::codecs::gif::GifDecoder::new(Cursor::new(data))?.into_frames().take(2).count() > 1
+            image::codecs::gif::GifDecoder::new(Cursor::new(data))?
+                .into_frames()
+                .take(2)
+                .count()
+                > 1
         }
-        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(data))?.has_animation(),
+        ImageFormat::WebP => {
+            image::codecs::webp::WebPDecoder::new(Cursor::new(data))?.has_animation()
+        }
         _ => false,
     };
 
@@ -85,7 +97,15 @@ pub fn ingest(state: &State, data: &[u8]) -> anyhow::Result<Attachment> {
         if img.width() > MAX_SIDE || img.height() > MAX_SIDE {
             img = img.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Lanczos3);
         }
-        encode_webp(&img, if format == ImageFormat::Png { 90.0 } else { 82.0 }, format == ImageFormat::Png)
+        encode_webp(
+            &img,
+            if format == ImageFormat::Png {
+                90.0
+            } else {
+                82.0
+            },
+            format == ImageFormat::Png,
+        )
     };
 
     let thumb_img = if img.width() > THUMB_SIDE || img.height() > THUMB_SIDE {
@@ -154,14 +174,21 @@ pub async fn serve(
     Path((hash, kind)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+    if hash.len() != 32
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     if kind != "thumb" && kind != "full" {
         return StatusCode::NOT_FOUND.into_response();
     }
     let etag = format!("\"{hash}-{kind}\"");
-    if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v.as_bytes() == etag.as_bytes()) {
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+    {
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
     }
     let path = state.media_dir.join(format!("{hash}.{kind}"));
@@ -188,7 +215,10 @@ pub async fn serve(
             [
                 (header::CONTENT_TYPE, mime.to_string()),
                 (header::CONTENT_LENGTH, meta.len().to_string()),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable".to_string()),
+                (
+                    header::CACHE_CONTROL,
+                    "public, max-age=31536000, immutable".to_string(),
+                ),
                 (header::ETAG, etag),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             ],

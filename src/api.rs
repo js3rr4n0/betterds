@@ -17,9 +17,11 @@ pub struct Creds {
 fn token_response(r: Result<Result<String, AppError>, tokio::task::JoinError>) -> Response {
     match r {
         Ok(Ok(token)) => Json(serde_json_token(token)).into_response(),
-        Ok(Err(AppError(code, msg))) => {
-            (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), msg).into_response()
-        }
+        Ok(Err(AppError(code, msg))) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            msg,
+        )
+            .into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -38,7 +40,11 @@ fn serde_json_token(token: String) -> TokenBody {
 fn kdf_permits() -> &'static Semaphore {
     static S: OnceLock<Semaphore> = OnceLock::new();
     S.get_or_init(|| {
-        Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+        Semaphore::new(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        )
     })
 }
 
@@ -60,7 +66,10 @@ pub struct StatsBody {
 }
 
 pub async fn stats(Ax(state): Ax<Arc<State>>) -> Json<StatsBody> {
-    Json(StatsBody { state: state.stats(), rss_bytes: rss_bytes() })
+    Json(StatsBody {
+        state: state.stats(),
+        rss_bytes: rss_bytes(),
+    })
 }
 
 pub fn rss_bytes() -> u64 {

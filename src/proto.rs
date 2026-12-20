@@ -33,6 +33,44 @@ pub struct Member {
     pub user_id: Id,
     pub name: String,
     pub online: bool,
+    /// Role ids (never includes @everyone, which everybody has implicitly).
+    pub roles: Vec<Id>,
+}
+
+/// A guild role. The `@everyone` role has `id == guild_id` and position 0.
+/// Higher position = higher in the hierarchy: you can only manage roles and
+/// members strictly below your own highest role (the owner is above all).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Role {
+    pub id: Id,
+    pub name: String,
+    /// 0xRRGGBB, 0 = no color.
+    pub color: u32,
+    pub permissions: u64,
+    pub position: u16,
+}
+
+/// Permission bits.
+pub mod perm {
+    pub const SEND_MESSAGES: u64 = 1 << 0;
+    pub const ATTACH_FILES: u64 = 1 << 1;
+    pub const MANAGE_MESSAGES: u64 = 1 << 2;
+    pub const MANAGE_CHANNELS: u64 = 1 << 3;
+    pub const MANAGE_ROLES: u64 = 1 << 4;
+    pub const KICK_MEMBERS: u64 = 1 << 5;
+    pub const ADMINISTRATOR: u64 = 1 << 6;
+    pub const ALL: u64 = (1 << 7) - 1;
+    pub const DEFAULT_EVERYONE: u64 = SEND_MESSAGES | ATTACH_FILES;
+}
+
+/// A direct-message conversation as seen by one participant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Dm {
+    pub channel_id: Id,
+    /// The other participant.
+    pub user: User,
+    /// 0 if no messages yet.
+    pub last_message_id: Id,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,6 +85,7 @@ pub struct Guild {
     /// `ClientFrame::Users`.
     pub members: Vec<Member>,
     pub member_count: u32,
+    pub roles: Vec<Role>,
 }
 
 /// Above this many members a guild stops fanning out joins/presence to
@@ -86,23 +125,8 @@ pub struct Message {
 }
 
 // ---------------------------------------------------------------------------
-// Server -> client
+// Frames: `[op, [field, field, ...]]`
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ServerFrame {
-    Ready { user: User, guilds: Vec<Guild> },
-    MessageCreate { message: Message, nonce: u32 },
-    Typing { channel_id: Id, user_id: Id },
-    Presence { user_id: Id, online: bool },
-    GuildCreate(Guild),
-    ChannelCreate(Channel),
-    History { channel_id: Id, messages: Vec<Message>, complete: bool },
-    MemberJoin { guild_id: Id, member: Member },
-    Error { code: u16, message: String },
-    MessageDelete { channel_id: Id, id: Id },
-    Users(Vec<User>),
-}
 
 pub mod op {
     pub const READY: u8 = 0;
@@ -116,6 +140,12 @@ pub mod op {
     pub const ERROR: u8 = 8;
     pub const MESSAGE_DELETE: u8 = 9;
     pub const USERS: u8 = 10;
+    pub const DM_CREATE: u8 = 11;
+    pub const ROLE_UPDATE: u8 = 12;
+    pub const ROLE_DELETE: u8 = 13;
+    pub const MEMBER_UPDATE: u8 = 14;
+    pub const MEMBER_REMOVE: u8 = 15;
+    pub const GUILD_DELETE: u8 = 16;
 
     pub const C_IDENTIFY: u8 = 0;
     pub const C_SEND: u8 = 1;
@@ -126,240 +156,107 @@ pub mod op {
     pub const C_CREATE_CHANNEL: u8 = 6;
     pub const C_DELETE_MESSAGE: u8 = 7;
     pub const C_USERS: u8 = 8;
+    pub const C_OPEN_DM: u8 = 9;
+    pub const C_CREATE_ROLE: u8 = 10;
+    pub const C_UPDATE_ROLE: u8 = 11;
+    pub const C_DELETE_ROLE: u8 = 12;
+    pub const C_SET_MEMBER_ROLES: u8 = 13;
+    pub const C_KICK: u8 = 14;
 }
 
-impl Serialize for ServerFrame {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut t = s.serialize_tuple(2)?;
-        match self {
-            ServerFrame::Ready { user, guilds } => {
-                t.serialize_element(&op::READY)?;
-                t.serialize_element(&(user, guilds))?;
-            }
-            ServerFrame::MessageCreate { message, nonce } => {
-                t.serialize_element(&op::MESSAGE_CREATE)?;
-                t.serialize_element(&(message, nonce))?;
-            }
-            ServerFrame::Typing { channel_id, user_id } => {
-                t.serialize_element(&op::TYPING)?;
-                t.serialize_element(&(channel_id, user_id))?;
-            }
-            ServerFrame::Presence { user_id, online } => {
-                t.serialize_element(&op::PRESENCE)?;
-                t.serialize_element(&(user_id, online))?;
-            }
-            ServerFrame::GuildCreate(g) => {
-                t.serialize_element(&op::GUILD_CREATE)?;
-                t.serialize_element(g)?;
-            }
-            ServerFrame::ChannelCreate(c) => {
-                t.serialize_element(&op::CHANNEL_CREATE)?;
-                t.serialize_element(c)?;
-            }
-            ServerFrame::History { channel_id, messages, complete } => {
-                t.serialize_element(&op::HISTORY)?;
-                t.serialize_element(&(channel_id, messages, complete))?;
-            }
-            ServerFrame::MemberJoin { guild_id, member } => {
-                t.serialize_element(&op::MEMBER_JOIN)?;
-                t.serialize_element(&(guild_id, member))?;
-            }
-            ServerFrame::Error { code, message } => {
-                t.serialize_element(&op::ERROR)?;
-                t.serialize_element(&(code, message))?;
-            }
-            ServerFrame::MessageDelete { channel_id, id } => {
-                t.serialize_element(&op::MESSAGE_DELETE)?;
-                t.serialize_element(&(channel_id, id))?;
-            }
-            ServerFrame::Users(u) => {
-                t.serialize_element(&op::USERS)?;
-                t.serialize_element(u)?;
-            }
-        }
-        t.end()
-    }
-}
+/// Defines a frame enum whose wire form is `[op, [fields...]]`, with serde
+/// impls generated from the field list.
+macro_rules! frames {
+    ($(#[$m:meta])* $name:ident { $( $(#[$vm:meta])* $op:path => $var:ident { $($f:ident : $t:ty),* $(,)? } ),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum $name { $( $(#[$vm])* $var { $($f: $t),* } ),* }
 
-impl<'de> Deserialize<'de> for ServerFrame {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = ServerFrame;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("[op, payload]")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<ServerFrame, A::Error> {
-                let op: u8 = a.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                macro_rules! next {
-                    () => {
-                        a.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?
-                    };
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut t = s.serialize_tuple(2)?;
+                match self {
+                    $( $name::$var { $($f),* } => {
+                        t.serialize_element(&$op)?;
+                        t.serialize_element(&( $($f,)* ))?;
+                    } )*
                 }
-                Ok(match op {
-                    op::READY => {
-                        let (user, guilds) = next!();
-                        ServerFrame::Ready { user, guilds }
-                    }
-                    op::MESSAGE_CREATE => {
-                        let (message, nonce) = next!();
-                        ServerFrame::MessageCreate { message, nonce }
-                    }
-                    op::TYPING => {
-                        let (channel_id, user_id) = next!();
-                        ServerFrame::Typing { channel_id, user_id }
-                    }
-                    op::PRESENCE => {
-                        let (user_id, online) = next!();
-                        ServerFrame::Presence { user_id, online }
-                    }
-                    op::GUILD_CREATE => ServerFrame::GuildCreate(next!()),
-                    op::CHANNEL_CREATE => ServerFrame::ChannelCreate(next!()),
-                    op::HISTORY => {
-                        let (channel_id, messages, complete) = next!();
-                        ServerFrame::History { channel_id, messages, complete }
-                    }
-                    op::MEMBER_JOIN => {
-                        let (guild_id, member) = next!();
-                        ServerFrame::MemberJoin { guild_id, member }
-                    }
-                    op::ERROR => {
-                        let (code, message) = next!();
-                        ServerFrame::Error { code, message }
-                    }
-                    op::MESSAGE_DELETE => {
-                        let (channel_id, id) = next!();
-                        ServerFrame::MessageDelete { channel_id, id }
-                    }
-                    op::USERS => ServerFrame::Users(next!()),
-                    other => return Err(de::Error::custom(format!("unknown op {other}"))),
-                })
+                t.end()
             }
         }
-        d.deserialize_tuple(2, V)
-    }
-}
 
-// ---------------------------------------------------------------------------
-// Client -> server
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClientFrame {
-    Identify { token: String },
-    Send { channel_id: Id, content: String, attachments: Vec<String>, nonce: u32 },
-    Typing { channel_id: Id },
-    History { channel_id: Id, before: Id, limit: u8 },
-    CreateGuild { name: String },
-    JoinGuild { invite: String },
-    CreateChannel { guild_id: Id, name: String },
-    DeleteMessage { channel_id: Id, id: Id },
-    /// Resolve user ids -> names (max 100 per request).
-    Users { ids: Vec<Id> },
-}
-
-impl Serialize for ClientFrame {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut t = s.serialize_tuple(2)?;
-        match self {
-            ClientFrame::Identify { token } => {
-                t.serialize_element(&op::C_IDENTIFY)?;
-                t.serialize_element(&(token,))?;
-            }
-            ClientFrame::Send { channel_id, content, attachments, nonce } => {
-                t.serialize_element(&op::C_SEND)?;
-                t.serialize_element(&(channel_id, content, attachments, nonce))?;
-            }
-            ClientFrame::Typing { channel_id } => {
-                t.serialize_element(&op::C_TYPING)?;
-                t.serialize_element(&(channel_id,))?;
-            }
-            ClientFrame::History { channel_id, before, limit } => {
-                t.serialize_element(&op::C_HISTORY)?;
-                t.serialize_element(&(channel_id, before, limit))?;
-            }
-            ClientFrame::CreateGuild { name } => {
-                t.serialize_element(&op::C_CREATE_GUILD)?;
-                t.serialize_element(&(name,))?;
-            }
-            ClientFrame::JoinGuild { invite } => {
-                t.serialize_element(&op::C_JOIN_GUILD)?;
-                t.serialize_element(&(invite,))?;
-            }
-            ClientFrame::CreateChannel { guild_id, name } => {
-                t.serialize_element(&op::C_CREATE_CHANNEL)?;
-                t.serialize_element(&(guild_id, name))?;
-            }
-            ClientFrame::DeleteMessage { channel_id, id } => {
-                t.serialize_element(&op::C_DELETE_MESSAGE)?;
-                t.serialize_element(&(channel_id, id))?;
-            }
-            ClientFrame::Users { ids } => {
-                t.serialize_element(&op::C_USERS)?;
-                t.serialize_element(&(ids,))?;
-            }
-        }
-        t.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for ClientFrame {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = ClientFrame;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("[op, payload]")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<ClientFrame, A::Error> {
-                let op: u8 = a.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                macro_rules! next {
-                    () => {
-                        a.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?
-                    };
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("[op, [fields]]")
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<$name, A::Error> {
+                        let op: u8 = a.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                        match op {
+                            $( $op => {
+                                let ( $($f,)* ): ( $($t,)* ) =
+                                    a.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                                Ok($name::$var { $($f),* })
+                            } )*
+                            other => Err(de::Error::custom(format_args!("unknown op {other}"))),
+                        }
+                    }
                 }
-                Ok(match op {
-                    op::C_IDENTIFY => {
-                        let (token,): (String,) = next!();
-                        ClientFrame::Identify { token }
-                    }
-                    op::C_SEND => {
-                        let (channel_id, content, attachments, nonce) = next!();
-                        ClientFrame::Send { channel_id, content, attachments, nonce }
-                    }
-                    op::C_TYPING => {
-                        let (channel_id,): (Id,) = next!();
-                        ClientFrame::Typing { channel_id }
-                    }
-                    op::C_HISTORY => {
-                        let (channel_id, before, limit) = next!();
-                        ClientFrame::History { channel_id, before, limit }
-                    }
-                    op::C_CREATE_GUILD => {
-                        let (name,): (String,) = next!();
-                        ClientFrame::CreateGuild { name }
-                    }
-                    op::C_JOIN_GUILD => {
-                        let (invite,): (String,) = next!();
-                        ClientFrame::JoinGuild { invite }
-                    }
-                    op::C_CREATE_CHANNEL => {
-                        let (guild_id, name) = next!();
-                        ClientFrame::CreateChannel { guild_id, name }
-                    }
-                    op::C_DELETE_MESSAGE => {
-                        let (channel_id, id) = next!();
-                        ClientFrame::DeleteMessage { channel_id, id }
-                    }
-                    op::C_USERS => {
-                        let (ids,): (Vec<Id>,) = next!();
-                        ClientFrame::Users { ids }
-                    }
-                    other => return Err(de::Error::custom(format!("unknown op {other}"))),
-                })
+                d.deserialize_tuple(2, V)
             }
         }
-        d.deserialize_tuple(2, V)
+    };
+}
+
+frames! {
+    /// Server -> client.
+    ServerFrame {
+        op::READY => Ready { user: User, guilds: Vec<Guild>, dms: Vec<Dm> },
+        op::MESSAGE_CREATE => MessageCreate { message: Message, nonce: u32 },
+        op::TYPING => Typing { channel_id: Id, user_id: Id },
+        op::PRESENCE => Presence { user_id: Id, online: bool },
+        op::GUILD_CREATE => GuildCreate { guild: Guild },
+        op::CHANNEL_CREATE => ChannelCreate { channel: Channel },
+        op::HISTORY => History { channel_id: Id, messages: Vec<Message>, complete: bool },
+        op::MEMBER_JOIN => MemberJoin { guild_id: Id, member: Member },
+        op::ERROR => Error { code: u16, message: String },
+        op::MESSAGE_DELETE => MessageDelete { channel_id: Id, id: Id },
+        op::USERS => Users { users: Vec<User> },
+        op::DM_CREATE => DmCreate { dm: Dm },
+        op::ROLE_UPDATE => RoleUpdate { guild_id: Id, role: Role },
+        op::ROLE_DELETE => RoleDelete { guild_id: Id, role_id: Id },
+        op::MEMBER_UPDATE => MemberUpdate { guild_id: Id, user_id: Id, roles: Vec<Id> },
+        op::MEMBER_REMOVE => MemberRemove { guild_id: Id, user_id: Id },
+        /// You were removed from (or left) a guild.
+        op::GUILD_DELETE => GuildDelete { guild_id: Id },
+    }
+}
+
+frames! {
+    /// Client -> server.
+    ClientFrame {
+        op::C_IDENTIFY => Identify { token: String },
+        op::C_SEND => Send { channel_id: Id, content: String, attachments: Vec<String>, nonce: u32 },
+        op::C_TYPING => Typing { channel_id: Id },
+        op::C_HISTORY => History { channel_id: Id, before: Id, limit: u8 },
+        op::C_CREATE_GUILD => CreateGuild { name: String },
+        op::C_JOIN_GUILD => JoinGuild { invite: String },
+        op::C_CREATE_CHANNEL => CreateChannel { guild_id: Id, name: String },
+        op::C_DELETE_MESSAGE => DeleteMessage { channel_id: Id, id: Id },
+        /// Resolve user ids -> names (max 100 per request).
+        op::C_USERS => Users { ids: Vec<Id> },
+        /// Open (or create) the DM channel with a user you share a guild with.
+        op::C_OPEN_DM => OpenDm { user_id: Id },
+        op::C_CREATE_ROLE => CreateRole { guild_id: Id, name: String, color: u32, permissions: u64 },
+        /// `position` moves the role in the hierarchy (1 = lowest above @everyone).
+        op::C_UPDATE_ROLE => UpdateRole { guild_id: Id, role_id: Id, name: String, color: u32, permissions: u64, position: u16 },
+        op::C_DELETE_ROLE => DeleteRole { guild_id: Id, role_id: Id },
+        op::C_SET_MEMBER_ROLES => SetMemberRoles { guild_id: Id, user_id: Id, roles: Vec<Id> },
+        /// Kick a member; kicking yourself leaves the guild.
+        op::C_KICK => Kick { guild_id: Id, user_id: Id },
     }
 }
 
@@ -385,7 +282,10 @@ mod tests {
             content: "hello world".into(),
             attachments: vec![],
         };
-        let f = ServerFrame::MessageCreate { message: m.clone(), nonce: 7 };
+        let f = ServerFrame::MessageCreate {
+            message: m.clone(),
+            nonce: 7,
+        };
         let b = encode(&f);
         assert_eq!(decode::<ServerFrame>(&b).unwrap(), f);
         // 3 ids (9 bytes each) + string + framing.
@@ -398,5 +298,124 @@ mod tests {
             nonce: 1,
         };
         assert_eq!(decode::<ClientFrame>(&encode(&c)).unwrap(), c);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn every_frame_roundtrips() {
+        let role = Role {
+            id: 1,
+            name: "Mod".into(),
+            color: 0xff00ff,
+            permissions: perm::ALL,
+            position: 3,
+        };
+        let user = User {
+            id: 2,
+            name: "a".into(),
+        };
+        let dm = Dm {
+            channel_id: 3,
+            user: user.clone(),
+            last_message_id: 4,
+        };
+        let member = Member {
+            user_id: 2,
+            name: "a".into(),
+            online: true,
+            roles: vec![1],
+        };
+        let guild = Guild {
+            id: 5,
+            name: "g".into(),
+            owner_id: 2,
+            invite: "x".into(),
+            channels: vec![Channel {
+                id: 6,
+                guild_id: 5,
+                name: "general".into(),
+            }],
+            members: vec![member.clone()],
+            member_count: 1,
+            roles: vec![role.clone()],
+        };
+        let server = vec![
+            ServerFrame::Ready {
+                user: user.clone(),
+                guilds: vec![guild.clone()],
+                dms: vec![dm.clone()],
+            },
+            ServerFrame::GuildCreate { guild },
+            ServerFrame::DmCreate { dm },
+            ServerFrame::RoleUpdate { guild_id: 5, role },
+            ServerFrame::RoleDelete {
+                guild_id: 5,
+                role_id: 1,
+            },
+            ServerFrame::MemberUpdate {
+                guild_id: 5,
+                user_id: 2,
+                roles: vec![1, 7],
+            },
+            ServerFrame::MemberRemove {
+                guild_id: 5,
+                user_id: 2,
+            },
+            ServerFrame::GuildDelete { guild_id: 5 },
+            ServerFrame::MemberJoin {
+                guild_id: 5,
+                member,
+            },
+            ServerFrame::Users { users: vec![user] },
+            ServerFrame::Error {
+                code: 403,
+                message: "no".into(),
+            },
+        ];
+        for f in server {
+            assert_eq!(decode::<ServerFrame>(&encode(&f)).unwrap(), f);
+        }
+        let client = vec![
+            ClientFrame::OpenDm { user_id: 9 },
+            ClientFrame::CreateRole {
+                guild_id: 1,
+                name: "r".into(),
+                color: 1,
+                permissions: 3,
+            },
+            ClientFrame::UpdateRole {
+                guild_id: 1,
+                role_id: 2,
+                name: "r".into(),
+                color: 1,
+                permissions: 3,
+                position: 2,
+            },
+            ClientFrame::DeleteRole {
+                guild_id: 1,
+                role_id: 2,
+            },
+            ClientFrame::SetMemberRoles {
+                guild_id: 1,
+                user_id: 2,
+                roles: vec![3],
+            },
+            ClientFrame::Kick {
+                guild_id: 1,
+                user_id: 2,
+            },
+            ClientFrame::Identify { token: "t".into() },
+        ];
+        for f in client {
+            assert_eq!(decode::<ClientFrame>(&encode(&f)).unwrap(), f);
+        }
+        // Garbage must be rejected, not panic.
+        assert!(decode::<ClientFrame>(&[0x92, 99, 0x90]).is_err());
+        assert!(decode::<ClientFrame>(&[0x92, 1, 0x90]).is_err());
+        assert!(decode::<ClientFrame>(b"").is_err());
     }
 }

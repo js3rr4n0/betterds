@@ -5,7 +5,31 @@ database and the web client compiled in.
 
 **Features:** accounts (argon2id), servers ("guilds") with invite codes, text channels,
 real-time messages, typing indicators, presence, history with infinite scroll, message
-deletion, image attachments (paste, drag-and-drop or picker), per-connection rate limiting.
+deletion, image attachments (paste, drag-and-drop or picker), per-connection rate limiting,
+**direct messages** and **roles and permissions**.
+
+### Direct messages
+Click anyone in a server's member list (or a name in chat) and choose **Send message**. DMs live under
+the **DM** button at the top of the left rail, sorted by recent activity, with online status and unread badges.
+To limit spam, you can only start a DM with someone you share a server with. An existing conversation keeps
+working even if one of you leaves or is kicked. The other person learns about the conversation with its
+first message.
+
+### Roles and permissions
+Click the server name (⚙) to manage roles: name, color, permissions, order (▲▼) and deletion.
+Click a member to assign roles or kick them. The model follows Discord's:
+
+- `@everyone` holds the base permissions (default: send messages and attach images). Roles add to it.
+- Permissions: send messages, attach images, delete others' messages, create channels, manage roles,
+  kick members, administrator (everything).
+- **Hierarchy:** you can only edit, assign, move or delete roles below your highest role, and only
+  kick or re-role members whose highest role is below yours. The owner is above everyone, can't be kicked
+  and can't leave.
+- You can't grant permissions you don't have.
+- New roles start at the bottom, just above `@everyone`, so whoever created them can manage them.
+- Members are grouped in the member list by their highest role, and names take that role's color.
+- The server enforces every rule. The client only hides what you can't use.
+- Anyone except the owner can leave a server from the settings panel.
 
 ## Run
 
@@ -59,13 +83,22 @@ On a 4-core container, with server and load generator on the same machine:
 | | 1,000 clients × 200 msgs | 4,000 clients × 100 msgs |
 |---|---|---|
 | Deliveries | 200k, 100% | 400k, 100% |
-| Throughput | ~2.3M deliveries/s | ~2.0M deliveries/s |
-| p50 / p99 latency (whole burst) | 60 / 79 ms | 109 / 178 ms |
-| Server RSS | ~78 MB | ~124 MB (≤19 KB per idle connection) |
+| Throughput | ~2.4M deliveries/s | ~2.3M deliveries/s |
+| p50 / p99 latency (whole burst) | 50 / 68 ms | 101 / 145 ms |
+| Server RSS | ~67 MB | ~132 MB (≤19 KB per idle connection) |
+
+Every message passes a permission check: one hash lookup plus an OR over the member's roles.
 
 Latency is measured on a burst where all messages are sent at once, and the load generator competes
 with the server for the same CPUs.
 These numbers are not a direct comparison with Discord, whose real infrastructure was not benchmarked.
+
+## Tests
+
+```bash
+cargo test                      # protocol, permissions, role hierarchy, DMs, persistence, old-DB compatibility
+node tests/browser/e2e.js       # 3 browser users against a running server (needs the playwright package)
+```
 
 ## Layout
 
@@ -82,5 +115,6 @@ src/bin/loadtest.rs
 
 ## Not done yet
 
-Voice and video, DMs, roles and permissions beyond "owner", message edits and reactions, a native desktop
-client, horizontal scaling across several nodes, TLS (put a reverse proxy such as Caddy or nginx in front).
+Voice and video, group DMs, per-channel permission overrides, transferring server ownership, deleting
+servers or channels, message edits and reactions, a native desktop client, horizontal scaling across several
+nodes, TLS (put a reverse proxy such as Caddy or nginx in front).

@@ -14,13 +14,18 @@ pub struct IdGen {
 
 impl Default for IdGen {
     fn default() -> Self {
-        Self { last: AtomicU64::new(0) }
+        Self {
+            last: AtomicU64::new(0),
+        }
     }
 }
 
 impl IdGen {
     pub fn next(&self) -> u64 {
-        let now = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64)
+        let now = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64)
             .saturating_sub(EPOCH_MS)
             << SEQ_BITS;
         // Monotonic: take max(now, last + 1). If >4096 ids are made in one ms
@@ -28,7 +33,10 @@ impl IdGen {
         let mut prev = self.last.load(Ordering::Relaxed);
         loop {
             let next = now.max(prev + 1);
-            match self.last.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            match self
+                .last
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => return next,
                 Err(p) => prev = p,
             }
